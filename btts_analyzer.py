@@ -29,6 +29,14 @@ Impact = Literal["ALTO", "MEDIO", "BAJO"]
 #  - Mediocampista (M) ausente            -> BAJO IMPACTO
 POSITION_IMPACT: dict[str, Impact] = {"G": "ALTO", "F": "ALTO", "D": "MEDIO", "M": "BAJO"}
 
+# Parámetros de calibración del modelo (no inventan datos, solo regularizan)
+SHRINK_K = 3.0               # pseudo-partidos de prior al 50% en cada porcentaje
+SHRINK_PRIOR = 50.0          # valor hacia el que se contrae la muestra pequeña
+H2H_WEIGHT_CAP = 0.25        # peso máximo del H2H en la probabilidad final
+H2H_MIN_SAMPLE = 3           # por debajo de esto, el H2H no pondera
+CONF_ALTA_THRESHOLD = 65.0   # score mínimo para confianza "Alta"
+CONF_MEDIA_THRESHOLD = 35.0  # score mínimo para confianza "Media"
+
 
 # ==========================================================================
 # Modelos de datos (pydantic)
@@ -106,6 +114,10 @@ class BttsPrediction(BaseModel):
     confidence: Literal["Alta", "Media", "Baja"]
     justification: list[str] = []            # máximo 3 líneas, con datos reales
     risk_factor: Optional[str] = None
+    # --- Relleno aditivo (opcional): hook de valor esperado vs mercado ---
+    model_prob: Optional[float] = None       # probabilidad del modelo (0-100)
+    implied_prob: Optional[float] = None     # probabilidad implícita del mercado (0-100)
+    edge: Optional[float] = None             # model_prob - implied_prob (puntos porcentuales)
 
 
 class MatchAnalysis(BaseModel):
@@ -127,6 +139,65 @@ class MatchAnalysis(BaseModel):
     xg: Optional[dict] = None                # {"home": float, "away": float} si hay xG
     prediction: Optional[BttsPrediction] = None
     errors: list[str] = []                   # fallos parciales (el pipeline continúa)
+
+
+# ==========================================================================
+# Utilidades de calibración (no alteran datos crudos: solo regularizan)
+# ==========================================================================
+def _shrink(pct: Optional[float], n: int, k: float = SHRINK_K, prior: float = SHRINK_PRIOR) -> float:
+    """Contrae un porcentaje hacia `prior` en función de `n`.
+
+    Interpretación bayesiana: `k` pseudo-partidos observados al valor `prior`.
+    Con n≈k el porcentaje crudo pesa ~50%; con n grande apenas se mueve.
+    Si no hay datos, devuelve el prior (nunca inventa un 0 ni un 100).
+    """
+    if pct is None or n <= 0:
+        return prior
+    return (pct * n + prior * k) / (n + k)
+
+
+def _h2h_weight(sample_size: int) -> float:
+    """Peso del H2H en la probabilidad final, escalado por muestra y acotado."""
+    if sample_size < H2H_MIN_SAMPLE:
+        return 0.0
+    return min(H2H_WEIGHT_CAP, sample_size * 0.05)
+
+
+def _calibrate_confidence(
+    p: float,
+    home_form: TeamForm,
+    away_form: TeamForm,
+    h2h: Optional[H2HStats],
+) -> Literal["Alta", "Media", "Baja"]:
+    """Score-based confidence usando margen, cobertura y (des)acuerdo del H2H.
+
+    Componentes:
+      * margin_score   (0–50): 2 puntos por cada pp de margen sobre 50%.
+      * coverage_score (0–30): 3 puntos por partido, hasta 10 partidos.
+      * Penalización ×0.6 en margin si la muestra mínima < 5.
+      * Penalización −15 si el H2H discrepa fuertemente (≥20 pp).
+    """
+    margin = abs(p - 50.0)
+    coverage = min(home_form.sample_size, away_form.sample_size)
+
+    margin_score = min(margin * 2.0, 50.0)
+    if coverage < 5:
+        margin_score *= 0.6
+    coverage_score = min(coverage, 10) * 3.0
+
+    conflict = 0.0
+    if h2h is not None and h2h.sample_size >= H2H_MIN_SAMPLE and h2h.btts_pct is not None:
+        model_yes = p >= 50.0
+        h2h_yes = h2h.btts_pct >= 50.0
+        if model_yes != h2h_yes and abs(h2h.btts_pct - 50.0) >= 20.0:
+            conflict = 15.0
+
+    total = margin_score + coverage_score - conflict
+    if total >= CONF_ALTA_THRESHOLD:
+        return "Alta"
+    if total >= CONF_MEDIA_THRESHOLD:
+        return "Media"
+    return "Baja"
 
 
 # ==========================================================================
@@ -331,6 +402,40 @@ def extract_btts_odds(odds_payload: dict) -> list[BttsOddsRow]:
 
 
 # ==========================================================================
+# E') Hook de valor esperado vs mercado (aditivo, opcional)
+# ==========================================================================
+def _attach_market_ev(prediction: BttsPrediction, odds_rows: list[BttsOddsRow]) -> None:
+    """Rellena `implied_prob` y `edge` a partir de la mejor cuota disponible
+    del lado que predice el modelo. Si no hay cuotas o `model_prob` es None,
+    no toca nada (los campos quedan en None)."""
+    if prediction.model_prob is None or not odds_rows:
+        return
+
+    prices_yes: list[float] = []
+    prices_no: list[float] = []
+    for row in odds_rows:
+        for raw, bucket in ((row.yes, prices_yes), (row.no, prices_no)):
+            if not raw:
+                continue
+            try:
+                price = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if price > 1.0:
+                bucket.append(price)
+
+    pred_yes = prediction.prediction == "BTTS YES"
+    pool = prices_yes if pred_yes else prices_no
+    if not pool:
+        return
+
+    best_price = max(pool)                     # mejor cuota = mayor pago
+    implied = 100.0 / best_price               # probabilidad implícita (0-100)
+    prediction.implied_prob = round(implied, 2)
+    prediction.edge = round(prediction.model_prob - implied, 2)
+
+
+# ==========================================================================
 # F) Predicción BTTS (solo con datos reales)
 # ==========================================================================
 def predict_btts(
@@ -341,33 +446,46 @@ def predict_btts(
     away_lineup: Optional[TeamLineupInfo],
 ) -> Optional[BttsPrediction]:
     """Emite la predicción BTTS. Devuelve None si no hay datos suficientes
-    (nunca se inventa una predicción sin base real)."""
+    (nunca se inventa una predicción sin base real).
+
+    Nota: la firma es idéntica a la versión anterior. El hook de EV se
+    aplica después, en `analyze_match`, con `_attach_market_ev`.
+    """
     if (
         home_form is None or home_form.sample_size == 0
         or away_form is None or away_form.sample_size == 0
     ):
         return None
 
-    # Estimación heurística: probabilidad de que cada equipo marcar,
-    # promediando "marca X" con "el rival encaja".
-    p = (
-        home_form.scored_pct + away_form.conceded_pct
-        + away_form.scored_pct + home_form.conceded_pct
-    ) / 4.0
-    if h2h is not None and h2h.sample_size >= 3 and h2h.btts_pct is not None:
-        p = 0.8 * p + 0.2 * h2h.btts_pct
+    # Guarda defensiva: si por alguna razón un pct es None pese a tener muestra,
+    # no arriesgamos una predicción inventada.
+    if any(x is None for x in (
+        home_form.scored_pct, home_form.conceded_pct,
+        away_form.scored_pct, away_form.conceded_pct,
+    )):
+        return None
 
-    prediction = "BTTS YES" if p >= 50.0 else "BTTS NO"
-    margin = abs(p - 50.0)
-    coverage = min(home_form.sample_size, away_form.sample_size)
-    if margin >= 20 and coverage >= 6:
-        confidence = "Alta"
-    elif margin >= 10 and coverage >= 4:
-        confidence = "Media"
+    # Probabilidad base: cada porcentaje se contrae hacia 50% según su muestra.
+    h_scored = _shrink(home_form.scored_pct, home_form.sample_size)
+    a_conceded = _shrink(away_form.conceded_pct, away_form.sample_size)
+    a_scored = _shrink(away_form.scored_pct, away_form.sample_size)
+    h_conceded = _shrink(home_form.conceded_pct, home_form.sample_size)
+    p_base = (h_scored + a_conceded + a_scored + h_conceded) / 4.0
+
+    # H2H: peso dependiente de la muestra, no 20% fijo.
+    if h2h is not None and h2h.sample_size >= H2H_MIN_SAMPLE and h2h.btts_pct is not None:
+        w = _h2h_weight(h2h.sample_size)
+        h2h_adj = _shrink(h2h.btts_pct, h2h.sample_size)
+        p = (1.0 - w) * p_base + w * h2h_adj
     else:
-        confidence = "Baja"
+        p = p_base
 
-    # Justificación: máximo 3 líneas, solo con números reales
+    p = max(0.0, min(100.0, p))
+
+    prediction: Literal["BTTS YES", "BTTS NO"] = "BTTS YES" if p >= 50.0 else "BTTS NO"
+    confidence = _calibrate_confidence(p, home_form, away_form, h2h)
+
+    # Justificación: máximo 3 líneas, solo con números reales (formato intacto).
     lines: list[str] = []
     hf, af = home_form, away_form
     lines.append(
@@ -385,7 +503,7 @@ def predict_btts(
         )
     lines = lines[:3]
 
-    # Factor de riesgo: bajas de alto/medio impacto y alineación sin confirmar
+    # Factor de riesgo: bajas de alto/medio impacto y alineación sin confirmar.
     risks: list[str] = []
     for info, label in ((home_lineup, "Local"), (away_lineup, "Visitante")):
         if info is None:
@@ -405,6 +523,7 @@ def predict_btts(
         confidence=confidence,
         justification=lines,
         risk_factor=risk_factor,
+        model_prob=round(p, 2),
     )
 
 
@@ -487,5 +606,10 @@ def analyze_match(
         analysis.home_form, analysis.away_form, analysis.h2h,
         analysis.home_lineup, analysis.away_lineup,
     )
+
+    # -- E') EV vs mercado (aditivo, no toca `prediction` ni `confidence`) --
+    if analysis.prediction is not None and analysis.btts_odds:
+        _attach_market_ev(analysis.prediction, analysis.btts_odds)
+
     analysis.errors = errors
     return analysis
