@@ -11,9 +11,22 @@ on:
         required: false
         default: ""
 
+# Solo leemos del repo: no necesitamos write en nada.
+permissions:
+  contents: read
+
+# Evita que un dispatch manual se solape con el cron del mismo día y se
+# pisen `reportes/YYYY-MM-DD.json`. Un solo run a la vez por rama.
+concurrency:
+  group: btts-daily-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
+    # Tope duro: si la API o los reintentos se atascan, no se eterniza.
+    timeout-minutes: 45
+
     steps:
       - name: Clonar el repositorio
         uses: actions/checkout@v4
@@ -27,15 +40,81 @@ jobs:
       - name: Instalar dependencias
         run: pip install -r requirements.txt
 
+      - name: Validar fecha de entrada
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          INPUT_DATE: ${{ github.event.inputs.date }}
+        shell: bash
+        run: |
+          if [ -n "$INPUT_DATE" ]; then
+            if ! [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error::Formato de fecha inválido: '$INPUT_DATE' (esperado YYYY-MM-DD)"
+              exit 1
+            fi
+            echo "Fecha validada: $INPUT_DATE"
+          else
+            echo "Sin fecha manual: se usará hoy (UTC)"
+          fi
+
       - name: Ejecutar análisis BTTS del día
         env:
           THESTATSAPI_API_KEY: ${{ secrets.THESTATSAPI_API_KEY }}
+          # Variable de entorno en lugar de interpolación directa en el shell:
+          # evita inyección de comandos si el input contiene metacaracteres.
+          INPUT_DATE: ${{ github.event.inputs.date }}
+        shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            python main.py --date "${{ github.event.inputs.date }}"
+          if [ -z "${THESTATSAPI_API_KEY:-}" ]; then
+            echo "::error::Falta el secret THESTATSAPI_API_KEY"
+            exit 1
+          fi
+          if [ -n "$INPUT_DATE" ]; then
+            python main.py --date "$INPUT_DATE"
           else
             python main.py
           fi
+
+      - name: Añadir resumen al job
+        if: always()
+        shell: bash
+        run: |
+          REPORT=$(ls -1t reportes/*.json 2>/dev/null | head -1 || true)
+          if [ -z "$REPORT" ]; then
+            echo "## Análisis BTTS" >> "$GITHUB_STEP_SUMMARY"
+            echo "⚠️ No se generó ningún reporte JSON en \`reportes/\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python - "$REPORT" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as fh:
+              r = json.load(fh)
+          s = r.get("summary", {})
+          total_dec = (s.get("hits", 0) or 0) + (s.get("misses", 0) or 0)
+          print(f"## Análisis BTTS — {r.get('date', 'N/D')}")
+          print("")
+          print("| Métrica | Valor |")
+          print("|---|---|")
+          print(f"| Partidos del día | {s.get('total_matches', 0)} |")
+          print(f"| Analizados | {s.get('analyzed', 0)} |")
+          print(f"| BTTS YES predichos | {s.get('predicted_yes', 0)} |")
+          print(f"| BTTS NO predichos | {s.get('predicted_no', 0)} |")
+          print(f"| Verificables | {s.get('verifiable', 0)} |")
+          print(f"| Aciertos / Fallos | {s.get('hits', 0)} / {s.get('misses', 0)} |")
+          pct = s.get("hit_pct")
+          print(f"| % acierto | {'N/D' if pct is None else f'{pct:.1f}%'} |")
+          print("")
+          preds = [a for a in r.get("analyses", []) if a.get("prediction")]
+          if preds:
+              print("### Predicciones del día")
+              print("")
+              print("| Partido | Predicción | Confianza |")
+              print("|---|---|---|")
+              for a in preds:
+                  p = a["prediction"]
+                  print(f"| {a['home_team_name']} vs {a['away_team_name']} "
+                        f"| {p['prediction']} | {p['confidence']} |")
+          PY
 
       - name: Guardar reporte JSON como artefacto
         if: always()
@@ -45,3 +124,12 @@ jobs:
           path: reportes/*.json
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Fallar si no se generó reporte
+        if: always()
+        shell: bash
+        run: |
+          if ! ls reportes/*.json >/dev/null 2>&1; then
+            echo "::error::El pipeline terminó sin generar ningún reporte en reportes/"
+            exit 1
+          fi
