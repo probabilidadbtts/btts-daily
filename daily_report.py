@@ -35,6 +35,11 @@ console = Console()
 REPORT_DIR = "reportes"
 STATUSES_VALIDOS = {"scheduled", "live", "finished"}
 
+# Campos aditivos de EV en BttsPrediction: solo se serializan si los tres
+# tienen valor (es decir, cuando el partido traía cuotas). Esto preserva
+# exactamente el schema del JSON original para partidos sin cuotas.
+EV_FIELDS = ("model_prob", "implied_prob", "edge")
+
 
 # ==========================================================================
 # Modelos del reporte
@@ -82,9 +87,20 @@ class DailyReport(BaseModel):
 # ==========================================================================
 # Módulo 1 — Partidos del día
 # ==========================================================================
-def fetch_today_matches(client: TheStatsAPIClient) -> tuple[list[dict], dict[str, str]]:
-    """Obtiene todos los partidos del día y un mapa competition_id -> nombre."""
-    matches = client.get_matches(date_from=fecha_hoy(), date_to=fecha_hoy())
+def fetch_today_matches(
+    client: TheStatsAPIClient,
+    date: Optional[str] = None,
+) -> tuple[list[dict], dict[str, str]]:
+    """Obtiene los partidos de `date` (por defecto hoy) y un mapa
+    competition_id -> nombre.
+
+    IMPORTANTE: `date` debe propagarse desde `run()`. Antes se ignoraba y
+    siempre se consultaba `fecha_hoy()`, lo que rompía los backfills
+    históricos (el archivo salía con el nombre de la fecha pedida pero
+    con los partidos del día real).
+    """
+    target = date or fecha_hoy()
+    matches = client.get_matches(date_from=target, date_to=target)
     comp_names: dict[str, str] = {}
     try:
         comp_names = {c["id"]: c["name"] for c in client.get_competitions()}
@@ -123,18 +139,24 @@ def run_analyses(
     comp_names: dict[str, str],
 ) -> list[MatchAnalysis]:
     analyses: list[MatchAnalysis] = []
+    skipped = 0
+    failed = 0
     for m in matches:
         if m.get("status") not in STATUSES_VALIDOS:
             logger.info("Partido %s con status=%s: se omite del análisis",
                         m.get("id"), m.get("status"))
+            skipped += 1
             continue
         try:
             console.print(f"[dim]Analizando {m.get('home_team',{}).get('name','?')} vs "
                           f"{m.get('away_team',{}).get('name','?')} ({m.get('id')})...[/dim]")
             analyses.append(analyze_match(client, m, comp_names.get(m.get("competition_id", ""))))
         except Exception as exc:  # nunca abortar el pipeline completo
+            failed += 1
             logger.exception("Error analizando el partido %s: %s", m.get("id"), exc)
             console.print(f"[red]Error en {m.get('id')}: {exc}. Se continúa con el siguiente.[/red]")
+    logger.info("Análisis: %d ok, %d fallidos, %d omitidos por status",
+                len(analyses), failed, skipped)
     return analyses
 
 
@@ -229,7 +251,7 @@ def run(date: Optional[str] = None) -> DailyReport:
 
     # Módulo 1
     console.rule(f"[bold]MÓDULO 1 — Partidos del día ({date} UTC)[/bold]")
-    matches, comp_names = fetch_today_matches(client)
+    matches, comp_names = fetch_today_matches(client, date)  # ← fix: propagar `date`
     matches_today = [to_basic(m, comp_names) for m in matches]
     render_part1(matches_today)
 
@@ -267,11 +289,39 @@ def run(date: Optional[str] = None) -> DailyReport:
     return report
 
 
+# ==========================================================================
+# Serialización / persistencia
+# ==========================================================================
+def _serialize_report(report: DailyReport) -> dict:
+    """Serializa el reporte a dict JSON-ready.
+
+    Preserva el esquema original: los campos aditivos de EV
+    (`model_prob`, `implied_prob`, `edge`) solo se incluyen cuando los tres
+    tienen valor — es decir, cuando el partido tenía cuotas disponibles.
+    En los partidos sin cuotas, el JSON resultante es **exactamente el mismo**
+    que antes de la mejora (cero claves nuevas, cero `null`s añadidos).
+    """
+    data = report.model_dump(mode="json")
+    for a in data.get("analyses", []):
+        pred = a.get("prediction")
+        if not isinstance(pred, dict):
+            continue
+        if any(pred.get(k) is None for k in EV_FIELDS):
+            for k in EV_FIELDS:
+                pred.pop(k, None)
+    return data
+
+
 def save_report(report: DailyReport) -> str:
     os.makedirs(REPORT_DIR, exist_ok=True)
     path = os.path.join(REPORT_DIR, f"{report.date}.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(report.model_dump(mode="json"), fh, ensure_ascii=False, indent=2)
+    try:
+        data = _serialize_report(report)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError) as exc:
+        logger.error("No se pudo serializar el reporte %s: %s", report.date, exc)
+        raise
     console.print(f"[green]Reporte guardado en {path}[/green]")
     return path
 
@@ -424,6 +474,15 @@ def render_analysis(a: MatchAnalysis) -> None:
                       f"(confianza [{conf_style}]{a.prediction.confidence}[/{conf_style}])")
         for line in a.prediction.justification:
             console.print(f"   • {line}")
+        # EV vs mercado (solo si el análisis trae las 3 piezas)
+        if a.prediction.model_prob is not None:
+            ev = f"   Prob. modelo: [bold]{a.prediction.model_prob:.1f}%[/bold]"
+            if a.prediction.implied_prob is not None:
+                ev += f" | Implícita: {a.prediction.implied_prob:.1f}%"
+            if a.prediction.edge is not None:
+                edge_style = "green" if a.prediction.edge > 0 else "red"
+                ev += f" | Edge: [{edge_style}]{a.prediction.edge:+.1f} pp[/{edge_style}]"
+            console.print(ev)
         if a.prediction.risk_factor:
             console.print(f"   [red]⚠ Riesgo: {a.prediction.risk_factor}[/red]")
     console.print()
@@ -464,12 +523,14 @@ def render_summary(summary: DaySummary, analyses: list[MatchAnalysis]) -> None:
     console.print(table)
 
     con_pred = [a for a in analyses if a.prediction is not None]
-    if con_pred:
-        orden = {"Alta": 0, "Media": 1, "Baja": 2}
-        con_pred.sort(key=lambda a: (orden[a.prediction.confidence], a.match_id))
+    if not con_pred:
+        return
+    orden = {"Alta": 0, "Media": 1, "Baja": 2}
+    con_pred.sort(key=lambda a: (orden[a.prediction.confidence], a.match_id))
+    mayor = con_pred[0]
+    console.print(f"Mayor confianza: [bold]{mayor.home_team_name} vs {mayor.away_team_name}[/bold] "
+                  f"-> {mayor.prediction.prediction} ({mayor.prediction.confidence})")
+    if len(con_pred) > 1:
         menor = con_pred[-1]
-        mayor = con_pred[0]
-        console.print(f"Mayor confianza: [bold]{mayor.home_team_name} vs {mayor.away_team_name}[/bold] "
-                      f"-> {mayor.prediction.prediction} ({mayor.prediction.confidence})")
         console.print(f"Menor confianza: [bold]{menor.home_team_name} vs {menor.away_team_name}[/bold] "
                       f"-> {menor.prediction.prediction} ({menor.prediction.confidence})")
