@@ -470,7 +470,15 @@ def predict_btts(
     a_conceded = _shrink(away_form.conceded_pct, away_form.sample_size)
     a_scored = _shrink(away_form.scored_pct, away_form.sample_size)
     h_conceded = _shrink(home_form.conceded_pct, home_form.sample_size)
-    p_base = (h_scored + a_conceded + a_scored + h_conceded) / 4.0
+
+    # --- FIX MATEMÁTICO: BTTS es una INTERSECCIÓN, no una media. ---
+    # P(Local marca) = (Ataque Local + Defensa Visitante) / 2
+    # P(Visitante marca) = (Ataque Visitante + Defensa Local) / 2
+    p_home_scores = (h_scored + a_conceded) / 2.0
+    p_away_scores = (a_scored + h_conceded) / 2.0
+    
+    # P(Ambos marcan) = P(Local marca) * P(Visitante marca)
+    p_base = (p_home_scores * p_away_scores) / 100.0
 
     # H2H: peso dependiente de la muestra, no 20% fijo.
     if h2h is not None and h2h.sample_size >= H2H_MIN_SAMPLE and h2h.btts_pct is not None:
