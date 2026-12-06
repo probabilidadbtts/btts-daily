@@ -1,533 +1,623 @@
 """
-backtesting.py
---------------
-Backtesting del modelo BTTS sobre partidos YA TERMINADOS.
+btts_analyzer.py
+----------------
+Lógica de análisis BTTS (Both Teams To Score / Ambos Equipos Marcan).
 
-Para cada partido finished del período elegido (por defecto los últimos 7
-días), el modelo se reconstruye SOLO con información disponible ANTES del
-partido (forma e H2H filtrados por fecha), se emite la predicción y se
-compara con el resultado real (marcador a 90', campo `regulation` si existe).
-
-Además del acierto global, calcula métricas de calibración:
-  - Brier score   (error cuadrático medio de la probabilidad)
-  - Log loss      (entropía cruzada de la probabilidad)
-  - Reliability   (probabilidad estimada vs frecuencia observada por bucket)
-
-REGLA ABSOLUTA: ningún dato inventado. Todo proviene de llamadas reales a
-TheStatsAPI. Sin datos previos suficientes -> el partido se excluye de las
-métricas (no se predice nada).
-
-Uso:
-    python backtesting.py                 # últimos 7 días
-    python backtesting.py --days 14       # últimos 14 días
-    python backtesting.py --days 7 --competition comp_id   # una competición
-    python backtesting.py --days 30 --max 200              # limitar partidos
-
-Salida: tablas rich + JSON en reportes/backtest_YYYY-MM-DD.json
+REGLA ABSOLUTA: ningún dato se inventa. Todo proviene de llamadas reales a
+TheStatsAPI. Si un dato no está disponible, el valor es None y la salida
+muestra "N/D".
 """
 
 from __future__ import annotations
 
-import argparse
-import json
-import logging
-import math
-import os
-import sys
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
+import requests
 from pydantic import BaseModel
-from rich import box
-from rich.console import Console
-from rich.table import Table
 
-from btts_analyzer import (
-    MatchAnalysis,
-    compute_h2h,
-    compute_team_form,
-    predict_btts,
-)
 from thestatsapi_client import TheStatsAPIClient, TheStatsAPIError
 
-logger = logging.getLogger("backtesting")
-console = Console()
+FORM_LIMIT = 10          # últimos N partidos por condición (local/visitante)
+H2H_LIMIT = 10           # últimos N enfrentamientos directos
 
-REPORT_DIR = "reportes"
-DEFAULT_DAYS = 7
-EPS = 1e-15                       # para log loss sin log(0)
+Venue = Literal["home", "away"]
+Impact = Literal["ALTO", "MEDIO", "BAJO"]
+# La API solo expone posición G/D/M/F: no distingue central de lateral,
+# ni mediocentro defensivo de mediapunta. Por eso:
+#  - Portero (G) o delantero (F) ausente  -> ALTO IMPACTO
+#  - Defensor (D) ausente                 -> MEDIO IMPACTO
+#  - Mediocampista (M) ausente            -> BAJO IMPACTO
+POSITION_IMPACT: dict[str, Impact] = {"G": "ALTO", "F": "ALTO", "D": "MEDIO", "M": "BAJO"}
+
+# Parámetros de calibración del modelo (no inventan datos, solo regularizan)
+SHRINK_K = 3.0               # pseudo-partidos de prior al 50% en cada porcentaje
+SHRINK_PRIOR = 50.0          # valor hacia el que se contrae la muestra pequeña
+H2H_WEIGHT_CAP = 0.25        # peso máximo del H2H en la probabilidad final
+H2H_MIN_SAMPLE = 3           # por debajo de esto, el H2H no pondera
+CONF_ALTA_THRESHOLD = 65.0   # score mínimo para confianza "Alta"
+CONF_MEDIA_THRESHOLD = 35.0  # score mínimo para confianza "Media"
 
 
 # ==========================================================================
-# Modelos
+# Modelos de datos (pydantic)
 # ==========================================================================
-class BacktestMatch(BaseModel):
+class FormMatch(BaseModel):
     match_id: str
     date: str
-    competition_id: str = ""
+    opponent: str
+    venue: Venue
+    goals_for: int
+    goals_against: int
+    scored: bool
+    conceded: bool
+    btts: bool
+
+
+class TeamForm(BaseModel):
+    team_id: str
+    team_name: str
+    venue: Venue
+    sample_size: int
+    scored_pct: Optional[float] = None       # % partidos donde marcó
+    conceded_pct: Optional[float] = None     # % partidos donde encajó
+    btts_pct: Optional[float] = None         # % BTTS Yes
+    avg_goals_for: Optional[float] = None
+    avg_goals_against: Optional[float] = None
+    matches: list[FormMatch] = []
+
+
+class H2HMatch(BaseModel):
+    match_id: str
+    date: str
+    home_team: str
+    away_team: str
+    home_goals: int
+    away_goals: int
+    btts: bool
+
+
+class H2HStats(BaseModel):
+    sample_size: int
+    btts_pct: Optional[float] = None
+    avg_total_goals: Optional[float] = None
+    matches: list[H2HMatch] = []
+
+
+class PlayerAbsence(BaseModel):
+    player_id: str
+    name: str
+    position: Optional[str] = None
+    impact: Impact
+
+
+class TeamLineupInfo(BaseModel):
+    team_id: str
+    team_name: str
+    lineup_type: Optional[str] = None        # predicted / team_sheet / played
+    confirmed: bool = False
+    formation: Optional[str] = None
+    goalkeeper: Optional[str] = None
+    defenders: list[str] = []
+    forwards: list[str] = []
+    absent_players: list[PlayerAbsence] = []
+    note: Optional[str] = None               # p.ej. "Alineación no publicada aún"
+
+
+class BttsOddsRow(BaseModel):
+    bookmaker: str
+    yes: Optional[str] = None                # cuota BTTS Yes (string, como la API)
+    no: Optional[str] = None                 # cuota BTTS No
+
+
+class BttsPrediction(BaseModel):
+    prediction: Literal["BTTS YES", "BTTS NO"]
+    confidence: Literal["Alta", "Media", "Baja"]
+    justification: list[str] = []            # máximo 3 líneas, con datos reales
+    risk_factor: Optional[str] = None
+    # --- Relleno aditivo (opcional): hook de valor esperado vs mercado ---
+    model_prob: Optional[float] = None       # probabilidad del modelo (0-100)
+    implied_prob: Optional[float] = None     # probabilidad implícita del mercado (0-100)
+    edge: Optional[float] = None             # model_prob - implied_prob (puntos porcentuales)
+
+
+class MatchAnalysis(BaseModel):
+    match_id: str
+    competition_id: str
     competition_name: Optional[str] = None
-    home: str
-    away: str
-    score: str                          # marcador a 90'
-    real_btts: str                      # "BTTS YES" / "BTTS NO"
-    prediction: str                     # "BTTS YES" / "BTTS NO"
-    confidence: str                     # Alta / Media / Baja
-    hit: bool
-    justification: list[str] = []
-    # --- aditivos (opcionales): calibración por partido ---
-    model_prob: Optional[float] = None  # probabilidad YES (0-100) del modelo
-    brier: Optional[float] = None       # (p - y)^2 para este partido
-    log_loss: Optional[float] = None    # -log(p_actual) para este partido
-
-
-class BacktestReport(BaseModel):
-    generated_at: str
-    days: int
-    period_from: str
-    period_to: str
-    competition_filter: Optional[str] = None
-    matches: list[BacktestMatch] = []
-    # Agregados
-    total_finished: int = 0             # partidos finished devueltos por la API
-    total_considered: int = 0           # tras filtros --competition y --max
-    predicted: int = 0                  # con predicción emitida
-    excluded_no_data: int = 0           # sin datos previos suficientes
-    hits: int = 0
-    misses: int = 0
-    hit_pct: Optional[float] = None
-    # Desglose por tipo de predicción
-    pred_yes: int = 0
-    pred_yes_hits: int = 0
-    pred_no: int = 0
-    pred_no_hits: int = 0
-    # Desglose por confianza
-    by_confidence: dict = {}
-    # Desglose por competición
-    by_competition: dict = {}
-    # --- aditivos: calibración global ---
-    brier_score: Optional[float] = None
-    log_loss: Optional[float] = None
-    calibration: dict = {}              # bucket -> {n, mean_prob, observed}
+    utc_date: Optional[str] = None
+    status: Optional[str] = None
+    home_team_id: str
+    home_team_name: str
+    away_team_id: str
+    away_team_name: str
+    home_form: Optional[TeamForm] = None
+    away_form: Optional[TeamForm] = None
+    h2h: Optional[H2HStats] = None
+    home_lineup: Optional[TeamLineupInfo] = None
+    away_lineup: Optional[TeamLineupInfo] = None
+    btts_odds: list[BttsOddsRow] = []
+    xg: Optional[dict] = None                # {"home": float, "away": float} si hay xG
+    prediction: Optional[BttsPrediction] = None
+    errors: list[str] = []                   # fallos parciales (el pipeline continúa)
 
 
 # ==========================================================================
-# Lógica principal
+# Utilidades de calibración (no alteran datos crudos: solo regularizan)
 # ==========================================================================
-def regulation_score(match: dict) -> tuple[Optional[int], Optional[int]]:
-    """Marcador a 90 minutos: regulation si existe, si no home/away."""
-    score = match.get("score") or {}
-    reg = score.get("regulation") or {}
-    if reg.get("home") is not None and reg.get("away") is not None:
-        return int(reg["home"]), int(reg["away"])
-    if score.get("home") is not None and score.get("away") is not None:
-        return int(score["home"]), int(score["away"])
-    return None, None
+def _shrink(pct: Optional[float], n: int, k: float = SHRINK_K, prior: float = SHRINK_PRIOR) -> float:
+    """Contrae un porcentaje hacia `prior` en función de `n`.
 
-
-def history_before(history: list[dict], before_date: str) -> list[dict]:
-    """Filtra el historial de un equipo dejando SOLO partidos anteriores
-    a `before_date` (backtesting sin fuga de información del futuro).
-
-    Comparación lexicográfica: los `utc_date` de la API están en formato
-    ISO 8601 UTC con milisegundos, así que `<` funciona como comparación
-    temporal.
+    Interpretación bayesiana: `k` pseudo-partidos observados al valor `prior`.
+    Con n≈k el porcentaje crudo pesa ~50%; con n grande apenas se mueve.
+    Si no hay datos, devuelve el prior (nunca inventa un 0 ni un 100).
     """
-    return [m for m in history if (m.get("utc_date") or "") < before_date]
+    if pct is None or n <= 0:
+        return prior
+    return (pct * n + prior * k) / (n + k)
 
 
-def _contribution_metrics(model_prob: Optional[float], real_btts: str) -> tuple[Optional[float], Optional[float]]:
-    """Devuelve (brier, log_loss) para un partido a partir de la probabilidad
-    YES del modelo y el resultado real. None si no hay probabilidad."""
-    if model_prob is None:
-        return None, None
-    p = max(0.0, min(1.0, model_prob / 100.0))
-    y = 1 if real_btts == "BTTS YES" else 0
-    brier = (p - y) ** 2
-    p_actual = p if y == 1 else 1.0 - p
-    p_actual = max(min(p_actual, 1.0 - EPS), EPS)
-    log_loss = -math.log(p_actual)
-    return round(brier, 4), round(log_loss, 4)
+def _h2h_weight(sample_size: int) -> float:
+    """Peso del H2H en la probabilidad final, escalado por muestra y acotado."""
+    if sample_size < H2H_MIN_SAMPLE:
+        return 0.0
+    return min(H2H_WEIGHT_CAP, sample_size * 0.05)
 
 
-def backtest_match(
-    match: dict,
-    home_history: list[dict],
-    away_history: list[dict],
-    competition_name: Optional[str],
-) -> Optional[BacktestMatch]:
-    """Reconstruye la predicción de un partido finished usando solo datos
-    anteriores a su fecha y la compara con el resultado real."""
-    hg, ag = regulation_score(match)
-    if hg is None or ag is None:
+def _calibrate_confidence(
+    p: float,
+    home_form: TeamForm,
+    away_form: TeamForm,
+    h2h: Optional[H2HStats],
+) -> Literal["Alta", "Media", "Baja"]:
+    """Score-based confidence usando margen, cobertura y (des)acuerdo del H2H.
+
+    Componentes:
+      * margin_score   (0–50): 2 puntos por cada pp de margen sobre 50%.
+      * coverage_score (0–30): 3 puntos por partido, hasta 10 partidos.
+      * Penalización ×0.6 en margin si la muestra mínima < 5.
+      * Penalización −15 si el H2H discrepa fuertemente (≥20 pp).
+    """
+    margin = abs(p - 50.0)
+    coverage = min(home_form.sample_size, away_form.sample_size)
+
+    margin_score = min(margin * 2.0, 50.0)
+    if coverage < 5:
+        margin_score *= 0.6
+    coverage_score = min(coverage, 10) * 3.0
+
+    conflict = 0.0
+    if h2h is not None and h2h.sample_size >= H2H_MIN_SAMPLE and h2h.btts_pct is not None:
+        model_yes = p >= 50.0
+        h2h_yes = h2h.btts_pct >= 50.0
+        if model_yes != h2h_yes and abs(h2h.btts_pct - 50.0) >= 20.0:
+            conflict = 15.0
+
+    total = margin_score + coverage_score - conflict
+    if total >= CONF_ALTA_THRESHOLD:
+        return "Alta"
+    if total >= CONF_MEDIA_THRESHOLD:
+        return "Media"
+    return "Baja"
+
+
+# ==========================================================================
+# A) / B) Forma reciente por condición (local / visitante)
+# ==========================================================================
+def compute_team_form(
+    team_matches: list[dict],
+    team_id: str,
+    team_name: str,
+    venue: Venue,
+    limit: int = FORM_LIMIT,
+) -> TeamForm:
+    """Calcula la forma reciente de un equipo SOLO en la condición indicada.
+
+    `team_matches` debe ser el historial del equipo (solo status=finished).
+    """
+    selected: list[dict] = []
+    for m in team_matches:
+        if m.get("status") != "finished" or not m.get("score"):
+            continue
+        if venue == "home" and m.get("home_team", {}).get("id") != team_id:
+            continue
+        if venue == "away" and m.get("away_team", {}).get("id") != team_id:
+            continue
+        selected.append(m)
+
+    selected.sort(key=lambda m: m.get("utc_date", ""), reverse=True)
+    selected = selected[:limit]
+
+    rows: list[FormMatch] = []
+    for m in selected:
+        is_home = m["home_team"]["id"] == team_id
+        gf = m["score"].get("home" if is_home else "away")
+        ga = m["score"].get("away" if is_home else "home")
+        if gf is None or ga is None:
+            continue
+        opponent = m["away_team" if is_home else "home_team"].get("name", "?")
+        rows.append(FormMatch(
+            match_id=m["id"],
+            date=m.get("utc_date", ""),
+            opponent=opponent,
+            venue="home" if is_home else "away",
+            goals_for=int(gf),
+            goals_against=int(ga),
+            scored=gf > 0,
+            conceded=ga > 0,
+            btts=gf > 0 and ga > 0,
+        ))
+
+    n = len(rows)
+    if n == 0:
+        return TeamForm(team_id=team_id, team_name=team_name, venue=venue, sample_size=0)
+
+    pct = lambda k: round(100.0 * sum(1 for r in rows if k(r)) / n, 1)
+    return TeamForm(
+        team_id=team_id,
+        team_name=team_name,
+        venue=venue,
+        sample_size=n,
+        scored_pct=pct(lambda r: r.scored),
+        conceded_pct=pct(lambda r: r.conceded),
+        btts_pct=pct(lambda r: r.btts),
+        avg_goals_for=round(sum(r.goals_for for r in rows) / n, 2),
+        avg_goals_against=round(sum(r.goals_against for r in rows) / n, 2),
+        matches=rows,
+    )
+
+
+# ==========================================================================
+# C) Head-to-head (derivado del historial, sin endpoint propio)
+# ==========================================================================
+def compute_h2h(
+    team_matches: list[dict],
+    home_id: str,
+    away_id: str,
+    limit: int = H2H_LIMIT,
+) -> H2HStats:
+    """Filtra el historial de un equipo quedándose con los enfrentamientos
+    entre home_id y away_id."""
+    games = [
+        m for m in team_matches
+        if m.get("status") == "finished"
+        and m.get("score")
+        and {m.get("home_team", {}).get("id"), m.get("away_team", {}).get("id")} == {home_id, away_id}
+    ]
+    games.sort(key=lambda m: m.get("utc_date", ""), reverse=True)
+    games = games[:limit]
+
+    rows: list[H2HMatch] = []
+    for m in games:
+        hg = m["score"].get("home")
+        ag = m["score"].get("away")
+        if hg is None or ag is None:
+            continue
+        rows.append(H2HMatch(
+            match_id=m["id"],
+            date=m.get("utc_date", ""),
+            home_team=m.get("home_team", {}).get("name", "?"),
+            away_team=m.get("away_team", {}).get("name", "?"),
+            home_goals=int(hg),
+            away_goals=int(ag),
+            btts=hg > 0 and ag > 0,
+        ))
+
+    n = len(rows)
+    if n == 0:
+        return H2HStats(sample_size=0)
+    return H2HStats(
+        sample_size=n,
+        btts_pct=round(100.0 * sum(1 for r in rows if r.btts) / n, 1),
+        avg_total_goals=round(sum(r.home_goals + r.away_goals for r in rows) / n, 2),
+        matches=rows,
+    )
+
+
+# ==========================================================================
+# D) Alineaciones y bajas
+# ==========================================================================
+def analyze_team_lineup(
+    client: TheStatsAPIClient,
+    match_id: str,
+    team_id: str,
+    team_name: str,
+) -> TeamLineupInfo:
+    """Obtiene la alineación del equipo en `match_id` y cruza con la plantilla
+    para detectar ausencias (jugadores en plantilla que no están ni en el
+    once ni en el banquillo)."""
+    try:
+        data = client.get_match_lineups(match_id)
+    except TheStatsAPIError as exc:
+        if exc.status_code == 404:
+            # No hay datos de alineación para este partido todavía
+            return TeamLineupInfo(
+                team_id=team_id, team_name=team_name,
+                note="Alineación no publicada aún",
+            )
+        raise
+
+    side = "home" if (data.get("home") or {}).get("id") == team_id else "away"
+    team_lu = data.get(side) or {}
+    starting = team_lu.get("starting_xi", []) or []
+    bench = team_lu.get("substitutes", []) or []
+
+    goalkeeper = next((p["name"] for p in starting if p.get("position") == "G"), None)
+    defenders = [p["name"] for p in starting if p.get("position") == "D"]
+    forwards = [p["name"] for p in starting if p.get("position") == "F"]
+
+    absent: list[PlayerAbsence] = []
+    note = None
+    try:
+        squad = client.get_team_players(team_id)
+        xi_ids = {p.get("id") for p in starting}
+        bench_ids = {p.get("id") for p in bench}
+        for p in squad:
+            pid = p.get("id")
+            if pid and pid not in xi_ids and pid not in bench_ids:
+                pos = p.get("position")
+                absent.append(PlayerAbsence(
+                    player_id=pid,
+                    name=p.get("name", "?"),
+                    position=pos,
+                    impact=POSITION_IMPACT.get(pos or "", "BAJO"),
+                ))
+    except (TheStatsAPIError, requests.RequestException):
+        note = "Plantilla no disponible; no se puede inferir bajas"
+
+    lineup_type = data.get("type")
+    confirmed = bool(data.get("confirmed"))
+    if lineup_type == "predicted":
+        note = (note + " | " if note else "") + "Alineación PROVISIONAL (predicted XI)"
+    elif not confirmed:
+        note = (note + " | " if note else "") + "Alineación no confirmada aún"
+
+    return TeamLineupInfo(
+        team_id=team_id,
+        team_name=team_name,
+        lineup_type=lineup_type,
+        confirmed=confirmed,
+        formation=team_lu.get("formation"),
+        goalkeeper=goalkeeper,
+        defenders=defenders,
+        forwards=forwards,
+        absent_players=absent,
+        note=note,
+    )
+
+
+# ==========================================================================
+# E) Cuotas BTTS
+# ==========================================================================
+def extract_btts_odds(odds_payload: dict) -> list[BttsOddsRow]:
+    """Extrae cuota BTTS Yes/No por bookmaker del payload de /odds."""
+    rows: list[BttsOddsRow] = []
+    for bk in odds_payload.get("bookmakers", []) or []:
+        btts = (bk.get("markets") or {}).get("btts")
+        if not btts:
+            continue
+        yes = (btts.get("yes") or {}).get("last_seen")
+        no = (btts.get("no") or {}).get("last_seen")
+        rows.append(BttsOddsRow(bookmaker=bk.get("bookmaker", "?"), yes=yes, no=no))
+    return rows
+
+
+# ==========================================================================
+# E') Hook de valor esperado vs mercado (aditivo, opcional)
+# ==========================================================================
+def _attach_market_ev(prediction: BttsPrediction, odds_rows: list[BttsOddsRow]) -> None:
+    """Rellena `implied_prob` y `edge` a partir de la mejor cuota disponible
+    del lado que predice el modelo. Si no hay cuotas o `model_prob` es None,
+    no toca nada (los campos quedan en None)."""
+    if prediction.model_prob is None or not odds_rows:
+        return
+
+    prices_yes: list[float] = []
+    prices_no: list[float] = []
+    for row in odds_rows:
+        for raw, bucket in ((row.yes, prices_yes), (row.no, prices_no)):
+            if not raw:
+                continue
+            try:
+                price = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if price > 1.0:
+                bucket.append(price)
+
+    pred_yes = prediction.prediction == "BTTS YES"
+    pool = prices_yes if pred_yes else prices_no
+    if not pool:
+        return
+
+    best_price = max(pool)                     # mejor cuota = mayor pago
+    implied = 100.0 / best_price               # probabilidad implícita (0-100)
+    prediction.implied_prob = round(implied, 2)
+    prediction.edge = round(prediction.model_prob - implied, 2)
+
+
+# ==========================================================================
+# F) Predicción BTTS (solo con datos reales)
+# ==========================================================================
+def predict_btts(
+    home_form: Optional[TeamForm],
+    away_form: Optional[TeamForm],
+    h2h: Optional[H2HStats],
+    home_lineup: Optional[TeamLineupInfo],
+    away_lineup: Optional[TeamLineupInfo],
+) -> Optional[BttsPrediction]:
+    """Emite la predicción BTTS. Devuelve None si no hay datos suficientes
+    (nunca se inventa una predicción sin base real).
+
+    Nota: la firma es idéntica a la versión anterior. El hook de EV se
+    aplica después, en `analyze_match`, con `_attach_market_ev`.
+    """
+    if (
+        home_form is None or home_form.sample_size == 0
+        or away_form is None or away_form.sample_size == 0
+    ):
         return None
 
+    # Guarda defensiva: si por alguna razón un pct es None pese a tener muestra,
+    # no arriesgamos una predicción inventada.
+    if any(x is None for x in (
+        home_form.scored_pct, home_form.conceded_pct,
+        away_form.scored_pct, away_form.conceded_pct,
+    )):
+        return None
+
+    # Probabilidad base: cada porcentaje se contrae hacia 50% según su muestra.
+    h_scored = _shrink(home_form.scored_pct, home_form.sample_size)
+    a_conceded = _shrink(away_form.conceded_pct, away_form.sample_size)
+    a_scored = _shrink(away_form.scored_pct, away_form.sample_size)
+    h_conceded = _shrink(home_form.conceded_pct, home_form.sample_size)
+
+    # --- FIX MATEMÁTICO: BTTS es una INTERSECCIÓN, no una media. ---
+    # P(Local marca) = (Ataque Local + Defensa Visitante) / 2
+    # P(Visitante marca) = (Ataque Visitante + Defensa Local) / 2
+    p_home_scores = (h_scored + a_conceded) / 2.0
+    p_away_scores = (a_scored + h_conceded) / 2.0
+    
+    # P(Ambos marcan) = P(Local marca) * P(Visitante marca)
+    p_base = (p_home_scores * p_away_scores) / 100.0
+
+    # H2H: peso dependiente de la muestra, no 20% fijo.
+    if h2h is not None and h2h.sample_size >= H2H_MIN_SAMPLE and h2h.btts_pct is not None:
+        w = _h2h_weight(h2h.sample_size)
+        h2h_adj = _shrink(h2h.btts_pct, h2h.sample_size)
+        p = (1.0 - w) * p_base + w * h2h_adj
+    else:
+        p = p_base
+
+    p = max(0.0, min(100.0, p))
+
+    prediction: Literal["BTTS YES", "BTTS NO"] = "BTTS YES" if p >= 50.0 else "BTTS NO"
+    confidence = _calibrate_confidence(p, home_form, away_form, h2h)
+
+    # Justificación: máximo 3 líneas, solo con números reales (formato intacto).
+    lines: list[str] = []
+    hf, af = home_form, away_form
+    lines.append(
+        f"Local en casa: marcó {sum(1 for m in hf.matches if m.scored)}/{hf.sample_size} "
+        f"y encajó {sum(1 for m in hf.matches if m.conceded)}/{hf.sample_size}."
+    )
+    lines.append(
+        f"Visitante fuera: marcó {sum(1 for m in af.matches if m.scored)}/{af.sample_size} "
+        f"y encajó {sum(1 for m in af.matches if m.conceded)}/{af.sample_size}."
+    )
+    if h2h is not None and h2h.sample_size > 0 and h2h.btts_pct is not None:
+        lines.append(
+            f"H2H: BTTS en {sum(1 for m in h2h.matches if m.btts)}/{h2h.sample_size} "
+            f"enfrentamientos."
+        )
+    lines = lines[:3]
+
+    # Factor de riesgo: bajas de alto/medio impacto y alineación sin confirmar.
+    risks: list[str] = []
+    for info, label in ((home_lineup, "Local"), (away_lineup, "Visitante")):
+        if info is None:
+            continue
+        if info.note and "no publicada" in info.note.lower():
+            risks.append(f"{label}: alineación no publicada aún")
+        alto = [a.name for a in info.absent_players if a.impact == "ALTO"]
+        medio = [a.name for a in info.absent_players if a.impact == "MEDIO"]
+        if alto:
+            risks.append(f"{label}: baja de ALTO impacto -> {', '.join(alto)}")
+        if medio:
+            risks.append(f"{label}: baja de medio impacto -> {', '.join(medio)}")
+    risk_factor = "; ".join(risks) if risks else None
+
+    return BttsPrediction(
+        prediction=prediction,
+        confidence=confidence,
+        justification=lines,
+        risk_factor=risk_factor,
+        model_prob=round(p, 2),
+    )
+
+
+# ==========================================================================
+# Pipeline completo por partido
+# ==========================================================================
+def analyze_match(
+    client: TheStatsAPIClient,
+    match: dict,
+    competition_name: Optional[str] = None,
+) -> MatchAnalysis:
+    """Ejecuta el pipeline A–F para un partido. Cada módulo aísla sus errores:
+    si un endpoint falla tras los reintentos, se registra y se continúa."""
     home = match.get("home_team") or {}
     away = match.get("away_team") or {}
     home_id, away_id = home.get("id", ""), away.get("id", "")
-    match_date = match.get("utc_date", "")
+    match_id = match.get("id", "")
+    errors: list[str] = []
 
-    # Punto en el tiempo: solo lo que se conocía ANTES del partido
-    hist_home = history_before(home_history, match_date)
-    hist_away = history_before(away_history, match_date)
-
-    home_form = compute_team_form(hist_home, home_id, home.get("name", "?"), "home")
-    away_form = compute_team_form(hist_away, away_id, away.get("name", "?"), "away")
-    h2h = compute_h2h(hist_home, home_id, away_id)
-
-    # Lineups = None a propósito: en backtesting no se conocen antes del pitido.
-    pred = predict_btts(home_form, away_form, h2h, None, None)
-    if pred is None:
-        return None
-
-    real = "BTTS YES" if hg > 0 and ag > 0 else "BTTS NO"
-    hit = pred.prediction == real
-    brier, log_loss = _contribution_metrics(pred.model_prob, real)
-
-    return BacktestMatch(
-        match_id=match.get("id", ""),
-        date=match_date,
+    analysis = MatchAnalysis(
+        match_id=match_id,
         competition_id=match.get("competition_id", ""),
         competition_name=competition_name,
-        home=home.get("name", "?"),
-        away=away.get("name", "?"),
-        score=f"{hg} - {ag}",
-        real_btts=real,
-        prediction=pred.prediction,
-        confidence=pred.confidence,
-        hit=hit,
-        justification=pred.justification,
-        model_prob=pred.model_prob,
-        brier=brier,
-        log_loss=log_loss,
+        utc_date=match.get("utc_date"),
+        status=match.get("status"),
+        home_team_id=home_id,
+        home_team_name=home.get("name", "?"),
+        away_team_id=away_id,
+        away_team_name=away.get("name", "?"),
     )
 
-
-def run_backtest(
-    client: TheStatsAPIClient,
-    days: int = DEFAULT_DAYS,
-    competition_id: Optional[str] = None,
-    max_matches: Optional[int] = None,
-    comp_names: Optional[dict[str, str]] = None,
-) -> BacktestReport:
-    """Ejecuta el backtesting sobre los partidos finished de los últimos `days` días."""
-    today = datetime.now(timezone.utc).date()
-    date_from = (today - timedelta(days=days)).isoformat()
-    date_to = today.isoformat()
-
-    console.print(f"[bold]Backtesting BTTS: partidos finished del {date_from} al {date_to}[/bold]")
-
-    # Nombres de competición (opcional)
-    if comp_names is None:
-        comp_names = {}
-        try:
-            comp_names = {c["id"]: c["name"] for c in client.get_competitions()}
-        except TheStatsAPIError as exc:
-            logger.error("No se pudieron obtener las competiciones: %s", exc)
-
-    # Partidos finished del período (todas las competiciones salvo filtro)
-    params: dict = {
-        "date_from": date_from,
-        "date_to": date_to,
-        "status": "finished",
-    }
-    finished = client.get_matches(**params)
-
-    report = BacktestReport(
-        generated_at=datetime.now(timezone.utc).isoformat(),
-        days=days,
-        period_from=date_from,
-        period_to=date_to,
-        competition_filter=competition_id,
-    )
-    report.total_finished = len(finished)
-
-    # Historiales por equipo (caché del cliente evita llamadas repetidas;
-    # un mismo equipo puede jugar varios partidos en el período)
-    team_history: dict[str, list[dict]] = {}
-
-    def get_history(team_id: str) -> list[dict]:
-        if team_id not in team_history:
-            try:
-                team_history[team_id] = client.get_matches(
-                    team_id=team_id, status="finished", per_page=100
-                )
-            except TheStatsAPIError as exc:
-                logger.error("Historial de %s no disponible: %s", team_id, exc)
-                team_history[team_id] = []
-        return team_history[team_id]
-
-    attempted = 0
-    for m in finished:
-        if competition_id and m.get("competition_id") != competition_id:
-            continue
-        if max_matches is not None and attempted >= max_matches:
-            break
-        # `attempted` cuenta INTENTOS (incluye los que fallarán), para que
-        # `--max` realmente acote el coste del backtest.
-        attempted += 1
-        report.total_considered += 1
-
-        home_id = (m.get("home_team") or {}).get("id", "")
-        away_id = (m.get("away_team") or {}).get("id", "")
-        try:
-            result = backtest_match(
-                m,
-                get_history(home_id),
-                get_history(away_id),
-                comp_names.get(m.get("competition_id", "")),
-            )
-        except Exception as exc:  # nunca abortar el backtest completo
-            logger.exception("Error en backtest del partido %s: %s", m.get("id"), exc)
-            continue
-        if result is None:
-            report.excluded_no_data += 1
-            continue
-        report.matches.append(result)
-
-    _aggregate(report)
-    return report
-
-
-def _aggregate(report: BacktestReport) -> None:
-    """Calcula agregados de acierto y calibración del backtest."""
-    report.predicted = len(report.matches)
-    report.hits = sum(1 for m in report.matches if m.hit)
-    report.misses = report.predicted - report.hits
-    if report.predicted:
-        report.hit_pct = round(100.0 * report.hits / report.predicted, 1)
-
-    by_conf: dict[str, dict] = {}
-    by_comp: dict[str, dict] = {}
-
-    brier_values: list[float] = []
-    log_loss_values: list[float] = []
-    # Buckets de 10 pp sobre la probabilidad YES del modelo
-    buckets: dict[str, dict] = {
-        f"{i*10}-{(i+1)*10}": {"n": 0, "sum_p": 0.0, "sum_y": 0}
-        for i in range(10)
-    }
-
-    for m in report.matches:
-        # Por tipo de predicción
-        if m.prediction == "BTTS YES":
-            report.pred_yes += 1
-            report.pred_yes_hits += int(m.hit)
-        else:
-            report.pred_no += 1
-            report.pred_no_hits += int(m.hit)
-
-        # Por confianza
-        c = by_conf.setdefault(m.confidence, {"n": 0, "hits": 0})
-        c["n"] += 1
-        c["hits"] += int(m.hit)
-
-        # Por competición
-        comp = m.competition_name or m.competition_id or "Desconocida"
-        k = by_comp.setdefault(comp, {"n": 0, "hits": 0})
-        k["n"] += 1
-        k["hits"] += int(m.hit)
-
-        # Calibración (solo si el modelo expone model_prob)
-        if m.model_prob is not None:
-            if m.brier is not None:
-                brier_values.append(m.brier)
-            if m.log_loss is not None:
-                log_loss_values.append(m.log_loss)
-            p = max(0.0, min(1.0, m.model_prob / 100.0))
-            y = 1 if m.real_btts == "BTTS YES" else 0
-            idx = min(int(p * 10), 9)
-            key = f"{idx*10}-{(idx+1)*10}"
-            b = buckets[key]
-            b["n"] += 1
-            b["sum_p"] += p
-            b["sum_y"] += y
-
-    for bucket in (by_conf, by_comp):
-        for v in bucket.values():
-            v["pct"] = round(100.0 * v["hits"] / v["n"], 1) if v["n"] else None
-    report.by_confidence = by_conf
-    report.by_competition = by_comp
-
-    if brier_values:
-        report.brier_score = round(sum(brier_values) / len(brier_values), 4)
-    if log_loss_values:
-        report.log_loss = round(sum(log_loss_values) / len(log_loss_values), 4)
-
-    calibration: dict[str, dict] = {}
-    for key in sorted(buckets.keys(), key=lambda k: int(k.split("-")[0])):
-        b = buckets[key]
-        if b["n"] == 0:
-            continue
-        calibration[key] = {
-            "n": b["n"],
-            "mean_prob": round(100.0 * b["sum_p"] / b["n"], 1),
-            "observed": round(100.0 * b["sum_y"] / b["n"], 1),
-        }
-    report.calibration = calibration
-
-
-# ==========================================================================
-# Renderizado y persistencia
-# ==========================================================================
-_HIT_STYLE = {True: "green", False: "red"}
-
-
-def render_backtest(report: BacktestReport) -> None:
-    # Resumen general
-    t = Table(title="Resumen del backtesting", box=box.SIMPLE, title_style="bold")
-    t.add_column("Métrica")
-    t.add_column("Valor", justify="right")
-    t.add_row("Período", f"{report.period_from} → {report.period_to}")
-    t.add_row("Partidos finished en el período", str(report.total_finished))
-    t.add_row("Considerados tras filtros (comp/max)", str(report.total_considered))
-    t.add_row("Sin datos previos suficientes (excluidos)", str(report.excluded_no_data))
-    t.add_row("Con predicción", str(report.predicted))
-    t.add_row("Aciertos", f"[green]{report.hits}[/green]")
-    t.add_row("Fallos", f"[red]{report.misses}[/red]")
-    t.add_row("% acierto global", "N/D" if report.hit_pct is None else f"[bold]{report.hit_pct:.1f}%[/bold]")
-    if report.pred_yes:
-        yes_pct = 100.0 * report.pred_yes_hits / report.pred_yes
-        t.add_row("BTTS YES predichos", f"{report.pred_yes} ({report.pred_yes_hits} aciertos, {yes_pct:.1f}%)")
-    else:
-        t.add_row("BTTS YES predichos", "0 (N/D)")
-    if report.pred_no:
-        no_pct = 100.0 * report.pred_no_hits / report.pred_no
-        t.add_row("BTTS NO predichos", f"{report.pred_no} ({report.pred_no_hits} aciertos, {no_pct:.1f}%)")
-    else:
-        t.add_row("BTTS NO predichos", "0 (N/D)")
-    t.add_row("Brier score", "N/D" if report.brier_score is None else f"{report.brier_score:.4f}")
-    t.add_row("Log loss", "N/D" if report.log_loss is None else f"{report.log_loss:.4f}")
-    console.print(t)
-
-    # Por confianza
-    if report.by_confidence:
-        tc = Table(title="Acierto por nivel de confianza", box=box.SIMPLE, title_style="bold")
-        tc.add_column("Confianza")
-        tc.add_column("Partidos", justify="right")
-        tc.add_column("Aciertos", justify="right")
-        tc.add_column("% acierto", justify="right")
-        for conf in ("Alta", "Media", "Baja"):
-            v = report.by_confidence.get(conf)
-            if not v:
-                continue
-            tc.add_row(conf, str(v["n"]), str(v["hits"]), "N/D" if v["pct"] is None else f"{v['pct']:.1f}%")
-        console.print(tc)
-
-    # Calibración (probabilidad estimada vs frecuencia observada)
-    if report.calibration:
-        tcal = Table(
-            title="Calibración del modelo (probabilidad estimada vs observada)",
-            box=box.SIMPLE, title_style="bold",
-        )
-        tcal.add_column("Bucket prob. YES (%)")
-        tcal.add_column("n", justify="right")
-        tcal.add_column("Prob. media", justify="right")
-        tcal.add_column("Frecuencia observada", justify="right")
-        tcal.add_column("Δ (obs − prob)", justify="right")
-        for key in sorted(report.calibration.keys(), key=lambda k: int(k.split("-")[0])):
-            v = report.calibration[key]
-            delta = v["observed"] - v["mean_prob"]
-            if abs(delta) < 5:
-                style = "green"
-            elif abs(delta) < 10:
-                style = "yellow"
-            else:
-                style = "red"
-            tcal.add_row(
-                key,
-                str(v["n"]),
-                f"{v['mean_prob']:.1f}%",
-                f"{v['observed']:.1f}%",
-                f"[{style}]{delta:+.1f} pp[/{style}]",
-            )
-        console.print(tcal)
-
-    # Por competición (solo las que tienen >= 3 partidos)
-    comps = [(k, v) for k, v in report.by_competition.items() if v["n"] >= 3]
-    if comps:
-        tk = Table(title="Acierto por competición (n ≥ 3)", box=box.SIMPLE, title_style="bold")
-        tk.add_column("Competición")
-        tk.add_column("Partidos", justify="right")
-        tk.add_column("Aciertos", justify="right")
-        tk.add_column("% acierto", justify="right")
-        for name, v in sorted(comps, key=lambda kv: -(kv[1]["pct"] or 0)):
-            tk.add_row(name, str(v["n"]), str(v["hits"]), f"{v['pct']:.1f}%")
-        console.print(tk)
-
-    # Detalle partido a partido (aciertos y fallos)
-    if report.matches:
-        td = Table(title="Detalle partido a partido", box=box.SIMPLE_HEAD, title_style="bold")
-        td.add_column("Fecha", style="dim")
-        td.add_column("Partido")
-        td.add_column("Marcador", justify="center")
-        td.add_column("BTTS real", justify="center")
-        td.add_column("Predicción", justify="center")
-        td.add_column("Conf.", justify="center")
-        td.add_column("Prob. YES", justify="right")
-        td.add_column("Resultado", justify="center")
-        for m in sorted(report.matches, key=lambda x: x.date):
-            style = _HIT_STYLE[m.hit]
-            prob_str = "—" if m.model_prob is None else f"{m.model_prob:.1f}%"
-            td.add_row(
-                m.date[:10],
-                f"{m.home} vs {m.away}",
-                m.score,
-                m.real_btts,
-                m.prediction,
-                m.confidence,
-                prob_str,
-                f"[{style}]{'✅ Acertado' if m.hit else '❌ Fallado'}[/]",
-            )
-        console.print(td)
-
-
-def save_backtest(report: BacktestReport) -> str:
-    os.makedirs(REPORT_DIR, exist_ok=True)
-    today = datetime.now(timezone.utc).date().isoformat()
-    path = os.path.join(REPORT_DIR, f"backtest_{today}.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(report.model_dump(mode="json"), fh, ensure_ascii=False, indent=2)
-    console.print(f"[green]Backtest guardado en {path}[/green]")
-    return path
-
-
-# ==========================================================================
-# Punto de entrada
-# ==========================================================================
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Backtesting del modelo BTTS sobre partidos finished recientes"
-    )
-    parser.add_argument("--days", type=int, default=DEFAULT_DAYS,
-                        help=f"Días hacia atrás a analizar (por defecto {DEFAULT_DAYS})")
-    parser.add_argument("--competition", default=None,
-                        help="Filtrar por competition_id (por defecto: todas)")
-    parser.add_argument("--max", type=int, default=None,
-                        help="Máximo de partidos a backtestar (por defecto: sin límite)")
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stderr)],
-    )
-
+    # -- A) + B) + C): un solo historial por equipo (caché evita duplicados) --
+    home_history: list[dict] = []
+    away_history: list[dict] = []
     try:
-        client = TheStatsAPIClient()
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        home_history = client.get_matches(team_id=home_id, status="finished", per_page=100)
+    except TheStatsAPIError as exc:
+        errors.append(f"forma local: {exc}")
+    try:
+        away_history = client.get_matches(team_id=away_id, status="finished", per_page=100)
+    except TheStatsAPIError as exc:
+        errors.append(f"forma visitante: {exc}")
 
-    report = run_backtest(
-        client,
-        days=args.days,
-        competition_id=args.competition,
-        max_matches=args.max,
+    if home_history:
+        analysis.home_form = compute_team_form(home_history, home_id, home.get("name", "?"), "home")
+        analysis.h2h = compute_h2h(home_history, home_id, away_id)
+    if away_history:
+        analysis.away_form = compute_team_form(away_history, away_id, away.get("name", "?"), "away")
+
+    # -- D) Alineaciones y bajas --
+    for team_id, team_name, attr in (
+        (home_id, home.get("name", "?"), "home_lineup"),
+        (away_id, away.get("name", "?"), "away_lineup"),
+    ):
+        try:
+            setattr(analysis, attr, analyze_team_lineup(client, match_id, team_id, team_name))
+        except TheStatsAPIError as exc:
+            errors.append(f"alineación {team_name}: {exc}")
+
+    # -- E) Cuotas BTTS (solo si el partido indica odds_available) --
+    if match.get("odds_available"):
+        try:
+            analysis.btts_odds = extract_btts_odds(client.get_match_odds(match_id))
+        except TheStatsAPIError as exc:
+            errors.append(f"cuotas: {exc}")
+
+    # -- xG del partido (solo si está jugado/terminado y xg_available) --
+    if match.get("status") == "finished" and match.get("xg_available"):
+        try:
+            stats = client.get_match_stats(match_id)
+            xg = (stats.get("overview") or {}).get("expected_goals") or {}
+            all_xg = xg.get("all") or {}
+            if all_xg.get("home") is not None and all_xg.get("away") is not None:
+                analysis.xg = {"home": all_xg["home"], "away": all_xg["away"]}
+        except TheStatsAPIError as exc:
+            errors.append(f"stats/xG: {exc}")
+
+    # -- F) Predicción --
+    analysis.prediction = predict_btts(
+        analysis.home_form, analysis.away_form, analysis.h2h,
+        analysis.home_lineup, analysis.away_lineup,
     )
-    render_backtest(report)
-    save_backtest(report)
-    return 0
 
+    # -- E') EV vs mercado (aditivo, no toca `prediction` ni `confidence`) --
+    if analysis.prediction is not None and analysis.btts_odds:
+        _attach_market_ev(analysis.prediction, analysis.btts_odds)
 
-if __name__ == "__main__":
-    sys.exit(main())
+    analysis.errors = errors
+    return analysis
